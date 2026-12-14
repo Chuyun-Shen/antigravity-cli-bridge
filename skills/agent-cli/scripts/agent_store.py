@@ -95,7 +95,9 @@ class WorkbenchStore:
                 error_text TEXT,
                 progress_file TEXT,
                 terminal_session TEXT,
-                owner_pid INTEGER
+                owner_pid INTEGER,
+                ssh_host TEXT,
+                remote_bin TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_sessions_scope_updated
                 ON sessions(scope, updated_at DESC);
@@ -123,6 +125,10 @@ class WorkbenchStore:
         cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(sessions)").fetchall()}
         if "owner_pid" not in cols:
             self.conn.execute("ALTER TABLE sessions ADD COLUMN owner_pid INTEGER")
+        if "ssh_host" not in cols:
+            self.conn.execute("ALTER TABLE sessions ADD COLUMN ssh_host TEXT")
+        if "remote_bin" not in cols:
+            self.conn.execute("ALTER TABLE sessions ADD COLUMN remote_bin TEXT")
 
     def _bump(self):
         self.conn.execute(
@@ -154,6 +160,8 @@ class WorkbenchStore:
         progress_file=None,
         terminal_session=None,
         owner_pid=None,
+        ssh_host=None,
+        remote_bin=None,
     ):
         scope = str(scope or "default")
         ts = now_ms()
@@ -190,10 +198,13 @@ class WorkbenchStore:
                         archived = 0, updated_at = ?, error_text = NULL,
                         progress_file = COALESCE(?, progress_file),
                         terminal_session = COALESCE(?, terminal_session),
-                        owner_pid = ?
+                        owner_pid = ?,
+                        ssh_host = COALESCE(?, ssh_host),
+                        remote_bin = COALESCE(?, remote_bin)
                     WHERE id = ?
                     """,
-                    (updated_name, model, effort, str(cwd), ts, progress_file, terminal_session, owner_pid, sid),
+                    (updated_name, model, effort, str(cwd), ts, progress_file, terminal_session, owner_pid,
+                     ssh_host, remote_bin, sid),
                 )
             else:
                 names = {
@@ -213,12 +224,13 @@ class WorkbenchStore:
                     INSERT INTO sessions (
                         id, scope, agent, name, cli, model, effort, cwd, native_id,
                         status, busy, archived, created_at, updated_at,
-                        progress_file, terminal_session, owner_pid
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', 1, 0, ?, ?, ?, ?, ?)
+                        progress_file, terminal_session, owner_pid, ssh_host, remote_bin
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', 1, 0, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         sid, scope, agent, name, cli_label, model, effort, str(cwd),
                         native_id, ts, ts, progress_file, terminal_session, owner_pid,
+                        ssh_host, remote_bin,
                     ),
                 )
 
@@ -432,6 +444,8 @@ class WorkbenchStore:
             "error_text": row["error_text"],
             "progress_file": row["progress_file"],
             "terminal_session": row["terminal_session"],
+            "ssh_host": row["ssh_host"] if "ssh_host" in row.keys() else None,
+            "remote_bin": row["remote_bin"] if "remote_bin" in row.keys() else None,
         }
 
     def get_prefs(self, scope):

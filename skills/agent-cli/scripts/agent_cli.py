@@ -6,6 +6,7 @@ import json
 import os
 import re
 import selectors
+import shlex
 import signal
 import subprocess
 import sys
@@ -33,6 +34,25 @@ CLAUDE_AUTH_ENV = (
     "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
 )
 CODEX_SANDBOX_MODES = ("read-only", "workspace-write", "danger-full-access")
+SSH_HOST_RE = re.compile(r"[A-Za-z0-9_@.%:+-]{1,253}")
+
+
+def validate_ssh_host(value):
+    if not isinstance(value, str) or not value or value.startswith("-") or not SSH_HOST_RE.fullmatch(value):
+        raise AgentError("--ssh-host 格式无效，请提供有效的 SSH 主机别名或 user@host。")
+    return value
+
+
+def validate_remote_bin(value):
+    if not isinstance(value, str) or not value or value.startswith("-") or any(c.isspace() or c == "\0" for c in value):
+        raise AgentError("--remote-bin 格式无效，请提供远程可执行文件名或路径（如 codex 或 ./codex-project）。")
+    return value
+
+
+def validate_remote_cwd(value):
+    if not isinstance(value, str) or not value.strip() or any(c in value for c in "\n\r\0"):
+        raise AgentError("远程工作目录 --cwd 无效。")
+    return value
 
 
 def valid_session_id(value, agent):
@@ -156,57 +176,83 @@ def run_claude(config, cwd, env, temporary, model, effort, session, prompt, time
     return actual_id, result.get("result", ""), result.get("usage"), {}
 
 
-def run_codex(config, cwd, env, temporary, model, effort, session, prompt, timeout, progress,
-              sandbox=None, service_tier=None):
-    api_base = ""
-    if config["mode"] == "api":
-        key, api_base = api_connection("codex", config)
-        env["CODEX_API_KEY"] = key
-        env["OPENAI_API_KEY"] = key
-        env.pop("OPENAI_BASE_URL", None)
-        if api_base:
-            env["OPENAI_BASE_URL"] = api_base
-    elif config["mode"] == "account":
-        env.pop("CODEX_API_KEY", None)
-        env.pop("OPENAI_API_KEY", None)
-        env.pop("OPENAI_BASE_URL", None)
-
-    last_message_path = temporary / "codex-last-message.txt"
+def build_codex_command(binary, cwd, model, effort, session, *, last_message_path=None,
+                        sandbox=None, service_tier=None, api_base="", ssh_host=None, fork=False):
     if session:
-        command = [
-            config["bin"], "exec", "resume",
+        subcommand = "fork" if fork else "resume"
+        inner = [
+            binary, "exec", subcommand,
             "--json",
             "--skip-git-repo-check",
             "--model", model,
             "-c", f"model_reasoning_effort={json.dumps(effort)}",
-            "-o", str(last_message_path),
         ]
+        if last_message_path is not None:
+            inner += ["-o", str(last_message_path)]
         if sandbox:
-            command += ["-c", f"sandbox_mode={json.dumps(sandbox)}"]
+            inner += ["-c", f"sandbox_mode={json.dumps(sandbox)}"]
         if service_tier:
-            command += ["-c", f"service_tier={json.dumps(service_tier)}"]
+            inner += ["-c", f"service_tier={json.dumps(service_tier)}"]
         if api_base:
-            command += ["-c", f"openai_base_url={json.dumps(api_base)}"]
-        command += [session, "-"]
+            inner += ["-c", f"openai_base_url={json.dumps(api_base)}"]
+        inner += [session, "-"]
     else:
-        command = [
-            config["bin"], "exec",
+        inner = [
+            binary, "exec",
             "--json",
             "--skip-git-repo-check",
-            "--cd", str(cwd),
+        ]
+        if not ssh_host:
+            inner += ["--cd", str(cwd)]
+        inner += [
             "--model", model,
             "-c", f"model_reasoning_effort={json.dumps(effort)}",
-            "-o", str(last_message_path),
         ]
+        if last_message_path is not None:
+            inner += ["-o", str(last_message_path)]
         if sandbox:
-            command += ["--sandbox", sandbox]
+            inner += ["--sandbox", sandbox]
         if service_tier:
-            command += ["-c", f"service_tier={json.dumps(service_tier)}"]
+            inner += ["-c", f"service_tier={json.dumps(service_tier)}"]
         if api_base:
-            command += ["-c", f"openai_base_url={json.dumps(api_base)}"]
-        command += ["-"]
+            inner += ["-c", f"openai_base_url={json.dumps(api_base)}"]
+        inner += ["-"]
 
-    code, stdout, stderr = run_process(command, cwd, env, prompt, timeout, progress, observe_codex)
+    if ssh_host:
+        remote_cmd = f"cd {shlex.quote(str(cwd))} && {shlex.join(inner)}"
+        return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", ssh_host, remote_cmd]
+    return inner
+
+
+def run_codex(config, cwd, env, temporary, model, effort, session, prompt, timeout, progress,
+              sandbox=None, service_tier=None, ssh_host=None, remote_bin=None, fork=False):
+    api_base = ""
+    if not ssh_host:
+        if config["mode"] == "api":
+            key, api_base = api_connection("codex", config)
+            env["CODEX_API_KEY"] = key
+            env["OPENAI_API_KEY"] = key
+            env.pop("OPENAI_BASE_URL", None)
+            if api_base:
+                env["OPENAI_BASE_URL"] = api_base
+        elif config["mode"] == "account":
+            env.pop("CODEX_API_KEY", None)
+            env.pop("OPENAI_API_KEY", None)
+            env.pop("OPENAI_BASE_URL", None)
+
+    binary = (remote_bin or "codex") if ssh_host else config["bin"]
+    last_message_path = None if ssh_host else (temporary / "codex-last-message.txt")
+    command = build_codex_command(
+        binary, cwd, model, effort, session,
+        last_message_path=last_message_path,
+        sandbox=sandbox,
+        service_tier=service_tier,
+        api_base=api_base,
+        ssh_host=ssh_host,
+        fork=fork,
+    )
+    proc_cwd = Path.cwd() if ssh_host else cwd
+    code, stdout, stderr = run_process(command, proc_cwd, env, prompt, timeout, progress, observe_codex)
 
     thread_id = None
     usage = None
@@ -239,12 +285,15 @@ def run_codex(config, cwd, env, temporary, model, effort, session, prompt, timeo
     if code or failed_error or not completed:
         raise AgentError(f"Codex（退出 {code}）\n{diagnostic(failed_error, last_error, stderr)}")
 
-    actual_id = valid_session_id(thread_id or session, "codex")
-    if session and thread_id and actual_id != session:
-        raise AgentError("Codex 返回了与请求不同的会话 ID。")
+    if fork:
+        actual_id = valid_session_id(thread_id, "codex")
+    else:
+        actual_id = valid_session_id(thread_id or session, "codex")
+        if session and thread_id and actual_id != session:
+            raise AgentError("Codex 返回了与请求不同的会话 ID。")
 
     output = ""
-    if last_message_path.is_file():
+    if last_message_path is not None and last_message_path.is_file():
         try:
             output = last_message_path.read_text(encoding="utf-8")
         except OSError:
@@ -252,7 +301,14 @@ def run_codex(config, cwd, env, temporary, model, effort, session, prompt, timeo
     if not output.strip() and messages:
         output = messages[-1]
 
-    return actual_id, output, usage, {}
+    additional = {}
+    if ssh_host:
+        additional["ssh_host"] = ssh_host
+        if remote_bin:
+            additional["remote_bin"] = remote_bin
+    if fork and session:
+        additional["forked_from"] = session
+    return actual_id, output, usage, additional
 
 
 PI_QUOTA_PATTERNS = re.compile(
@@ -628,25 +684,35 @@ def run_dsh(config, cwd, env, temporary, model, effort, session, prompt, timeout
 
 
 @contextmanager
-def session_guard(env_path, agent, session_id, cwd):
+def session_guard(env_path, agent, session_id, cwd, ssh_host=None):
     state = env_path.parent / ".agent-cli" / agent
     record = state / f"{session_id}.json"
     with locked(record.with_suffix(".lock"), nonblocking=True):
-        old = json_file(record).get("cwd")
-        if old and old != str(cwd):
-            raise AgentError(f"这个 {agent} 会话的工作目录是 {old}。请用原目录续接。")
+        existing = json_file(record)
+        old = existing.get("cwd")
+        old_host = existing.get("ssh_host")
+        if old and (old != str(cwd) or old_host != ssh_host):
+            where = f"{old_host}:{old}" if old_host else old
+            raise AgentError(f"这个 {agent} 会话的工作目录是 {where}。请用原主机与原目录续接。")
         yield record
 
 
 def run_turn(args, env_path, progress):
     _, values = read_env(env_path)
-    cwd = Path(args.cwd).expanduser().resolve(strict=True)
-    if not cwd.is_dir():
-        raise AgentError(f"工作目录不存在或不是目录。{cwd}")
-    config = agent_config(args.agent, values, cwd)
-    if not config["bin"]:
-        binary = config["bin_override"] or args.agent
-        raise AgentError(f"未找到 CLI {binary}。运行 status 检查路径，或设置 {AGENTS[args.agent]}_BIN。")
+    ssh_host = validate_ssh_host(args.ssh_host) if getattr(args, "ssh_host", None) else None
+    remote_bin = validate_remote_bin(args.remote_bin) if getattr(args, "remote_bin", None) else None
+    fork = bool(getattr(args, "fork", False))
+    if ssh_host:
+        cwd = validate_remote_cwd(args.cwd)
+        config = agent_config(args.agent, values, Path.cwd())
+    else:
+        cwd = Path(args.cwd).expanduser().resolve(strict=True)
+        if not cwd.is_dir():
+            raise AgentError(f"工作目录不存在或不是目录。{cwd}")
+        config = agent_config(args.agent, values, cwd)
+        if not config["bin"]:
+            binary = config["bin_override"] or args.agent
+            raise AgentError(f"未找到 CLI {binary}。运行 status 检查路径，或设置 {AGENTS[args.agent]}_BIN。")
     model = args.model or config["model"]
     effort = args.effort or config["effort"]
     for name, value in (("model", model), ("effort", effort)):
@@ -672,7 +738,7 @@ def run_turn(args, env_path, progress):
         secrets.update(pi_collect_secrets())
     env = os.environ.copy()
     env["AGENT_CLI_NESTED"] = "1"
-    guard = session_guard(env_path, args.agent, session, cwd) if session else nullcontext()
+    guard = session_guard(env_path, args.agent, session, cwd, ssh_host=ssh_host) if (session and not fork) else nullcontext()
     try:
         with guard as known_record, tempfile.TemporaryDirectory(prefix="agent-cli-") as temp:
             if progress:
@@ -683,7 +749,10 @@ def run_turn(args, env_path, progress):
                     db_path = env_path.parent / ".agent-cli" / "workbench.sqlite3"
                     progress.attach_workbench(
                         db_path, scope, cwd, redact(model, secrets), redact(effort, secrets), prompt,
-                        native_id=session, existing_session_id=args.workbench_session,
+                        native_id=None if fork else session,
+                        existing_session_id=args.workbench_session,
+                        ssh_host=ssh_host,
+                        remote_bin=remote_bin,
                     )
             if args.agent == "claude":
                 reply = run_claude(config, cwd, env, Path(temp), model, effort, session, prompt, args.timeout, progress,
@@ -695,8 +764,11 @@ def run_turn(args, env_path, progress):
                                progress, args.pi_provider)
             else:
                 codex_tier = "fast" if getattr(args, "fast", False) else getattr(args, "service_tier", None)
-                reply = run_codex(config, cwd, env, Path(temp), model, effort, session, prompt, args.timeout, progress,
-                                  args.codex_sandbox, service_tier=codex_tier)
+                reply = run_codex(
+                    config, cwd, env, Path(temp), model, effort, session, prompt, args.timeout, progress,
+                    args.codex_sandbox, service_tier=codex_tier,
+                    ssh_host=ssh_host, remote_bin=remote_bin, fork=fork,
+                )
             session_id, output, usage, additional = reply
             if progress:
                 if isinstance(output, str) and output.strip():
@@ -706,12 +778,17 @@ def run_turn(args, env_path, progress):
                 if progress.workbench_session_id:
                     additional["workbench_scope"] = progress.workbench_scope
                     additional["workbench_session_id"] = progress.workbench_session_id
-            record_data = json.dumps({"cwd": str(cwd)}, ensure_ascii=False) + "\n"
+            record_obj = {"cwd": str(cwd)}
+            if ssh_host:
+                record_obj["ssh_host"] = ssh_host
+            if remote_bin:
+                record_obj["remote_bin"] = remote_bin
+            record_data = json.dumps(record_obj, ensure_ascii=False) + "\n"
             try:
                 if known_record:
                     write_private(known_record, record_data)
                 else:
-                    with session_guard(env_path, args.agent, session_id, cwd) as new_record:
+                    with session_guard(env_path, args.agent, session_id, cwd, ssh_host=ssh_host) as new_record:
                         write_private(new_record, record_data)
             except OSError as error:
                 additional["session_warning"] = redact(f"本地工作目录记录保存失败。{error}", secrets)
@@ -719,7 +796,7 @@ def run_turn(args, env_path, progress):
         raise AgentError(redact(str(error), secrets)) from None
     return {
         "agent": args.agent, "cwd": str(cwd), "model": model, "effort": effort,
-        "session_id": session_id, "resumed": session is not None,
+        "session_id": session_id, "resumed": (session is not None) and (not fork),
         "output": redact(output, secrets) if isinstance(output, str) else output,
         "usage": usage, **additional,
     }
@@ -755,6 +832,12 @@ def main():
                      help="Codex CLI only: enable fast mode (-c service_tier=fast)")
     run.add_argument("--service-tier", choices=("fast", "priority", "default"),
                      help="Codex CLI only: override service_tier (defaults to ~/.codex/config.toml)")
+    run.add_argument("--ssh-host",
+                     help="Codex CLI only: run Codex on a remote host via SSH (e.g. my-gpu-box or user@host)")
+    run.add_argument("--remote-bin",
+                     help="Codex CLI with --ssh-host only: remote Codex binary or wrapper (default: codex, e.g. ./codex-project)")
+    run.add_argument("--fork", action="store_true",
+                     help="Codex CLI only: fork --session-id into a new thread instead of resuming in-place")
     run.add_argument("--progress", action="store_true", help="emit progress milestones on stderr and to a private run log")
     run.add_argument("--display-stream", action="store_true", help="stream visible reply and tool events to stderr without storing them")
     run.add_argument("--workbench", action=argparse.BooleanOptionalAction,
@@ -803,6 +886,18 @@ def main():
                 args.progress = True
             if args.codex_sandbox and args.agent != "codex":
                 raise AgentError("--codex-sandbox 仅适用于 Codex CLI。")
+            if args.ssh_host and args.agent != "codex":
+                raise AgentError("--ssh-host 仅适用于 Codex CLI。")
+            if args.remote_bin:
+                if args.agent != "codex":
+                    raise AgentError("--remote-bin 仅适用于 Codex CLI。")
+                if not args.ssh_host:
+                    raise AgentError("--remote-bin 须与 --ssh-host 一起使用。")
+            if args.fork:
+                if args.agent != "codex":
+                    raise AgentError("--fork 仅适用于 Codex CLI。")
+                if not args.session_id:
+                    raise AgentError("--fork 须与 --session-id 一起使用。")
             if args.workbench is None:
                 is_nested = os.getenv("AGENT_CLI_NESTED") == "1"
                 args.workbench = (not is_nested) and env_path == default_env and bool(

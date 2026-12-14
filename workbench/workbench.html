@@ -1330,7 +1330,7 @@
           if (state.filter === "running" && !s.busy) return false;
           if (state.filter === "archived" && !s.archived) return false;
           if (!q) return true;
-          const hay = `${displaySessionName(s)} ${s.cli} ${s.model} ${s.effort} ${s.cwd} ${s.preview || ""}`.toLowerCase();
+          const hay = `${displaySessionName(s)} ${s.cli} ${s.model} ${s.effort} ${s.ssh_host || ""} ${s.cwd} ${s.preview || ""}`.toLowerCase();
           return hay.includes(q);
         });
       }
@@ -1454,9 +1454,16 @@
         scopeChip.textContent = shortScope(active.scope);
         metabar.appendChild(scopeChip);
 
+        if (active.ssh_host) {
+          const sshChip = document.createElement("span");
+          sshChip.className = "chip";
+          sshChip.title = `SSH: ${active.ssh_host}${active.remote_bin ? ` (${active.remote_bin})` : ""}`;
+          sshChip.innerHTML = `<span class="chip-text">ssh:${escapeHtml(active.ssh_host)}</span>`;
+          metabar.appendChild(sshChip);
+        }
         const cwdChip = document.createElement("span");
         cwdChip.className = "chip";
-        cwdChip.title = active.cwd;
+        cwdChip.title = active.ssh_host ? `${active.ssh_host}:${active.cwd}` : active.cwd;
         cwdChip.innerHTML = `<span class="chip-text">${escapeHtml(shortPath(active.cwd))}</span>`;
         metabar.appendChild(cwdChip);
 

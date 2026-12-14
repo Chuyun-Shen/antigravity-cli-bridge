@@ -140,6 +140,8 @@ def launch_followup_turn(store, args):
         scope = existing["scope"]
         native_id = existing["native_id"]
         target_sid = existing["id"]
+        ssh_host = existing.get("ssh_host")
+        remote_bin = existing.get("remote_bin")
     else:
         agent = args.get("agent") or "codex"
         if agent not in AGENT_LABELS:
@@ -152,12 +154,18 @@ def launch_followup_turn(store, args):
         scope = args.get("scope") or os.getenv("ANTIGRAVITY_CONVERSATION_ID") or "default"
         native_id = None
         target_sid = None
+        ssh_host = None
+        remote_bin = None
 
     cli_script = SCRIPTS_DIR / "agent_cli.py"
     command = [
         sys.executable, "-B", str(cli_script), "run", agent,
         "--cwd", cwd, "--workbench", "--workbench-scope", scope,
     ]
+    if ssh_host:
+        command += ["--ssh-host", ssh_host]
+        if remote_bin:
+            command += ["--remote-bin", remote_bin]
     if model:
         command += ["--model", model]
     if effort:
@@ -168,9 +176,10 @@ def launch_followup_turn(store, args):
         command += ["--session-id", native_id]
     command += ["--prompt", prompt]
 
+    spawn_cwd = str(Path.home()) if ssh_host else cwd
     subprocess.Popen(
         command,
-        cwd=cwd,
+        cwd=spawn_cwd,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

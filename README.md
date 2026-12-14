@@ -260,6 +260,16 @@ python3 -B ~/.gemini/config/plugins/agent-cli/skills/agent-cli/scripts/agent_cli
   --session-id <NATIVE_SESSION_ID> \
   --workbench \
   --prompt "Apply the fix for item 2."
+
+# 通过 SSH 调用远程 Codex（可指定 --remote-bin 与 --fork 分叉已有线程，并实时同步本地工作台）
+python3 -B ~/.gemini/config/plugins/agent-cli/skills/agent-cli/scripts/agent_cli.py run codex \
+  --ssh-host my-gpu-box \
+  --remote-bin ./codex-project \
+  --cwd /data/project \
+  --session-id <REMOTE_THREAD_ID> \
+  --fork \
+  --workbench \
+  --prompt "Implement step 1 and run unit tests."
 ```
 
 ---
